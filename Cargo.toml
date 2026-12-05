@@ -1,0 +1,68 @@
+[workspace]
+resolver = "3"
+members = [
+    ".",
+    "crates/latencymon-core",
+    "crates/latencymon-sysinfo",
+    "crates/latencymon-etw",
+    "crates/latencymon-probe",
+    "crates/latencymon-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+latencymon-core = { path = "crates/latencymon-core" }
+latencymon-sysinfo = { path = "crates/latencymon-sysinfo" }
+latencymon-etw = { path = "crates/latencymon-etw" }
+latencymon-probe = { path = "crates/latencymon-probe" }
+latencymon-ui = { path = "crates/latencymon-ui" }
+
+gpui-kit = { version = "0.12.0", default-features = false, features = ["gpui-fast", "component", "assets"] }
+windows = "0.101"
+raw-cpuid = "11.6"
+arc-swap = "1.9"
+crossbeam-channel = "0.5"
+serde = { version = "1", features = ["derive"] }
+toml = "1.2"
+csv = "1.4"
+rfd = "0.18"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+winresource = "0.1"
+
+[package]
+name = "latencymon-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room portable Rust + GPUI reimplementation of LatencyMon"
+
+[features]
+default = ["uac-manifest"]
+uac-manifest = []
+no-uac-manifest = []
+
+[dependencies]
+latencymon-core.workspace = true
+latencymon-sysinfo.workspace = true
+latencymon-etw.workspace = true
+latencymon-probe.workspace = true
+latencymon-ui.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[build-dependencies]
+winresource.workspace = true
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = 3

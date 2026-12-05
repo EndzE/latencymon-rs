@@ -1,0 +1,16 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+*.pdb
+
+# Planning & scratch notes
+PLAN.md
+
+# Portable runtime data directory
+/data
+**/data/
+
+# Logs & OS junk
+*.log
+.DS_Store
+Thumbs.db
