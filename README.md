@@ -9,8 +9,8 @@ LatencyMon-RS is a portable Windows tool for diagnosing audio dropouts, gaming m
 
 **Requirements:** Windows 10 (1803+) or Windows 11 (64-bit) with Administrator privileges (required by Windows for kernel ETW tracing; embedded in the UAC manifest).
 
-1. Download `latencymon-rs.exe` from [Releases](https://github.com/EndzE/latencymon-rs/releases).
-2. Place it in any folder (for example, `C:\Tools\LatencyMon-RS\`).
+1. Download `latencymon-rs-vX.Y.Z-windows-x86_64-portable.zip` from [Releases](https://github.com/EndzE/latencymon-rs/releases).
+2. Extract it to any folder (for example, `C:\Tools\LatencyMon-RS\`).
 3. Run `latencymon-rs.exe`, accept the UAC prompt, and press **Start** (`Ctrl+M`).
 
 Leave it running while reproducing an audio glitch or frame stutter, then check **Top Offenders** on **Main**, peak execution times on **Drivers**, and per-core load on **CPUs**.

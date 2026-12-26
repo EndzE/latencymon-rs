@@ -76,7 +76,7 @@ jobs:
           RUSTFLAGS: "-C target-feature=+crt-static"
         run: cargo build --release --locked --bin latencymon-rs
 
-      - name: Package portable ZIP, standalone EXE, and SHA256SUMS
+      - name: Package portable ZIP and SHA256SUMS
         env:
           TAG: ${{ steps.version.outputs.tag }}
         run: |
@@ -97,9 +97,6 @@ jobs:
           $zipPath = Join-Path $distDir $zipName
           Compress-Archive -Path $stageRoot -DestinationPath $zipPath -CompressionLevel Optimal -Force
 
-          $standalonePath = Join-Path $distDir "latencymon-rs.exe"
-          Copy-Item $exeSrc -Destination $standalonePath
-
           # Smoke check: verify archive extracts cleanly and contains expected files
           $verifyDir = Join-Path $env:RUNNER_TEMP "verify-portable"
           if (Test-Path $verifyDir) { Remove-Item -Recurse -Force $verifyDir }
@@ -112,13 +109,9 @@ jobs:
           }
 
           # Write BOM-free UTF-8 SHA256SUMS.txt with LF line endings
-          $assets = @($zipPath, $standalonePath)
-          $lines = foreach ($asset in $assets) {
-            $hash = (Get-FileHash -Path $asset -Algorithm SHA256).Hash.ToLowerInvariant()
-            "$hash  $(Split-Path -Leaf $asset)"
-          }
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
           $sumsPath = Join-Path (Resolve-Path $distDir) "SHA256SUMS.txt"
-          [System.IO.File]::WriteAllText($sumsPath, (($lines -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
+          [System.IO.File]::WriteAllText($sumsPath, "$hash  $zipName`n", [System.Text.UTF8Encoding]::new($false))
 
           Write-Host "Packaged artifacts:"
           Get-ChildItem $distDir -File | Format-Table Name, Length
@@ -128,9 +121,7 @@ jobs:
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: |
-            dist/latencymon-rs-*-windows-x86_64-portable.zip
-            dist/latencymon-rs.exe
+          subject-path: dist/latencymon-rs-*-windows-x86_64-portable.zip
 
       - name: Generate release notes
         env:
@@ -142,8 +133,7 @@ jobs:
           [void]$notes.AppendLine("### Downloads (Windows 10 1803+ / Windows 11, x64)")
           [void]$notes.AppendLine("")
           [void]$notes.AppendLine("- **``$zipName``** — Portable bundle (``latencymon-rs.exe``, ``README.md``, ``LICENSE``). Extract anywhere and run.")
-          [void]$notes.AppendLine("- **``latencymon-rs.exe``** — Standalone portable executable.")
-          [void]$notes.AppendLine("- **``SHA256SUMS.txt``** — SHA-256 checksums for verifying downloads (build provenance attestations are also attached).")
+          [void]$notes.AppendLine("- **``SHA256SUMS.txt``** — SHA-256 checksum for verifying the download (build provenance attestation is also attached).")
           [void]$notes.AppendLine("")
           [void]$notes.AppendLine("> [!NOTE]")
           [void]$notes.AppendLine("> Binaries are not code-signed, so Windows SmartScreen may show *""Windows protected your PC""* — choose **More info -> Run anyway**. Administrator privileges are required for Windows kernel ETW tracing.")
@@ -178,7 +168,6 @@ jobs:
           $ghArgs = @(
             "release", "create", $env:TAG,
             "dist/latencymon-rs-$env:TAG-windows-x86_64-portable.zip",
-            "dist/latencymon-rs.exe",
             "dist/SHA256SUMS.txt",
             "--title", "LatencyMon-RS $env:TAG",
             "--notes-file", "dist/release-notes.md",
