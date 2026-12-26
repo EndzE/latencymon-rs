@@ -7,6 +7,10 @@ use crate::metrics::{
     TimelinePoint,
 };
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+type TidFallbackFn = Box<dyn Fn(u32) -> Option<u32> + Send>;
+type PathNormalizerFn = Box<dyn Fn(&str) -> String + Send>;
 
 #[derive(Debug, Clone, Copy)]
 pub struct DriverRange {
@@ -30,7 +34,8 @@ pub struct MetricsAggregator {
 
     processes: HashMap<u32, ProcessRow>,
     tid_to_pid: HashMap<u32, u32>,
-    tid_fallback: Option<Box<dyn Fn(u32) -> Option<u32> + Send>>,
+    tid_fallback: Option<TidFallbackFn>,
+    path_normalizer: Option<PathNormalizerFn>,
 
     cpus: Vec<CpuRow>,
     prev_cpu_exec_us: Vec<f64>,
@@ -73,7 +78,9 @@ pub struct MetricsAggregator {
     tick_hard_pagefaults: u32,
 
     // Monitor event ring buffer (populated only when config.monitor.enabled)
-    monitor_events: VecDeque<MonitorEvent>,
+    monitor_events: VecDeque<Arc<MonitorEvent>>,
+    cached_monitor_events: Arc<Vec<Arc<MonitorEvent>>>,
+    monitor_events_dirty: bool,
 
     // ETW counters
     etw_stats: EtwSessionStats,
@@ -117,6 +124,7 @@ impl MetricsAggregator {
             processes: proc_map,
             tid_to_pid,
             tid_fallback: None,
+            path_normalizer: None,
             cpus,
             prev_cpu_exec_us: vec![0.0; cpu_len],
             last_publish_elapsed: 0.0,
@@ -147,6 +155,8 @@ impl MetricsAggregator {
             tick_max_isr_us: 0.0,
             tick_hard_pagefaults: 0,
             monitor_events: VecDeque::new(),
+            cached_monitor_events: Arc::new(Vec::new()),
+            monitor_events_dirty: false,
             etw_stats,
             prev_events_processed: 0,
         }
@@ -156,8 +166,19 @@ impl MetricsAggregator {
         self.tid_fallback = Some(Box::new(f));
     }
 
-    pub fn update_cpu_speed(&mut self, speed: CpuSpeedCheck) {
-        self.cpu_speed = speed;
+    pub fn set_path_normalizer(&mut self, f: impl Fn(&str) -> String + Send + 'static) {
+        self.path_normalizer = Some(Box::new(f));
+    }
+
+    pub fn set_effective_etw_config(
+        &mut self,
+        buffer_size_kb: u32,
+        min_buffers: u32,
+        max_buffers: u32,
+    ) {
+        self.etw_stats.configured_buffer_size_kb = buffer_size_kb;
+        self.etw_stats.configured_min_buffers = min_buffers;
+        self.etw_stats.configured_max_buffers = max_buffers;
     }
 
     pub fn update_monitor_config(&mut self, monitor: crate::config::MonitorConfig) {
@@ -173,7 +194,9 @@ impl MetricsAggregator {
         if !self.config.cpus.is_monitored(cpu_index) {
             return;
         }
-        let val = latency_us.max(0.0);
+        let Some(val) = sanitize_duration_us(latency_us) else {
+            return;
+        };
         self.current_latency_us = val;
         if val > self.highest_latency_us {
             self.highest_latency_us = val;
@@ -203,7 +226,9 @@ impl MetricsAggregator {
                     {
                         continue;
                     }
-                    let dur = sanitize_duration_us(*duration_us);
+                    let Some(dur) = sanitize_duration_us(*duration_us) else {
+                        continue;
+                    };
                     let drv_idx = self.resolve_or_unknown_driver(*routine_addr);
                     let (drv_name, drv_desc) = {
                         let d = &mut self.drivers[drv_idx];
@@ -261,7 +286,9 @@ impl MetricsAggregator {
                     {
                         continue;
                     }
-                    let dur = sanitize_duration_us(*duration_us);
+                    let Some(dur) = sanitize_duration_us(*duration_us) else {
+                        continue;
+                    };
                     let drv_idx = self.resolve_or_unknown_driver(*routine_addr);
                     let (drv_name, drv_desc) = {
                         let d = &mut self.drivers[drv_idx];
@@ -317,7 +344,9 @@ impl MetricsAggregator {
                     duration_us,
                     ..
                 } => {
-                    let dur = sanitize_duration_us(*duration_us);
+                    let Some(dur) = sanitize_duration_us(*duration_us) else {
+                        continue;
+                    };
                     // In ETW PageFault_HardFault (Opcode 32), `TThreadId` in the payload is the
                     // authoritative faulting thread; `EventHeader.ProcessId` is often the arbitrary
                     // process context executing when disk I/O completed.
@@ -389,6 +418,17 @@ impl MetricsAggregator {
                 } => {
                     self.processes
                         .entry(*process_id)
+                        .and_modify(|row| {
+                            if row.image_name.starts_with("PID ")
+                                || !row.image_name.eq_ignore_ascii_case(image_name)
+                            {
+                                row.image_name = image_name.clone();
+                                row.full_path.clear();
+                                row.description.clear();
+                                row.company.clear();
+                                row.version.clear();
+                            }
+                        })
                         .or_insert_with(|| ProcessRow {
                             pid: *process_id,
                             image_name: image_name.clone(),
@@ -405,14 +445,20 @@ impl MetricsAggregator {
                         continue;
                     }
                     let end = base_address.saturating_add(*image_size);
-                    if self.resolve_driver_index(*base_address).is_some() {
-                        continue;
-                    }
-                    let file_name = file_path
+                    let normalized_path = match &self.path_normalizer {
+                        Some(norm) => norm(file_path),
+                        None => file_path.clone(),
+                    };
+                    let file_name = normalized_path
                         .rsplit(['\\', '/'])
                         .next()
-                        .unwrap_or(file_path.as_str())
+                        .unwrap_or(normalized_path.as_str())
                         .to_string();
+
+                    // Remove any stale overlapping address range before inserting the new load
+                    // (handles driver reload at a reused kernel VA even if Image_Unload was missed).
+                    self.driver_ranges
+                        .retain(|r| r.end <= *base_address || r.base >= end);
 
                     // Reuse existing enriched DriverRow if already seeded at startup (prevents
                     // duplicate blank rows when ETW Image_DCStart reports loaded drivers).
@@ -429,7 +475,7 @@ impl MetricsAggregator {
                         let idx = self.drivers.len();
                         self.drivers.push(DriverRow {
                             file_name,
-                            full_path: file_path.clone(),
+                            full_path: normalized_path,
                             base_address: *base_address,
                             ..Default::default()
                         });
@@ -444,11 +490,17 @@ impl MetricsAggregator {
                     self.driver_ranges.sort_unstable_by_key(|r| r.base);
                 }
 
+                RawKernelEvent::KernelImageUnload { base_address } => {
+                    if *base_address != 0 {
+                        self.driver_ranges.retain(|r| r.base != *base_address);
+                    }
+                }
+
                 RawKernelEvent::ProcessWakeupLatency {
                     cpu_index,
                     latency_us,
                 } => {
-                    self.ingest_probe_sample(*cpu_index, sanitize_duration_us(*latency_us));
+                    self.ingest_probe_sample(*cpu_index, *latency_us);
                 }
             }
         }
@@ -512,6 +564,11 @@ impl MetricsAggregator {
             0.0
         };
 
+        if self.monitor_events_dirty {
+            self.cached_monitor_events = Arc::new(self.monitor_events.iter().cloned().collect());
+            self.monitor_events_dirty = false;
+        }
+
         let mut snap = SessionSnapshot {
             state,
             backend: self.backend,
@@ -547,7 +604,7 @@ impl MetricsAggregator {
             processes: self.processes.values().cloned().collect(),
             cpus: self.cpus.clone(),
             timeline: self.timeline.iter().copied().collect(),
-            monitor_events: self.monitor_events.iter().cloned().collect(),
+            monitor_events: self.cached_monitor_events.clone(),
             etw_stats: self.etw_stats.clone(),
             conclusion: Conclusion::idle(),
         };
@@ -590,16 +647,18 @@ impl MetricsAggregator {
         if self.monitor_events.len() >= cap {
             self.monitor_events.pop_front();
         }
-        self.monitor_events.push_back(ev);
+        self.monitor_events.push_back(Arc::new(ev));
+        self.monitor_events_dirty = true;
     }
 }
 
 /// Guards against occasional QPC wrap/clock skew outliers (> 10 seconds in a single routine).
-fn sanitize_duration_us(raw: f64) -> f64 {
+/// Returns `None` so corrupt outliers are discarded rather than inflating `< 250 µs` counts.
+fn sanitize_duration_us(raw: f64) -> Option<f64> {
     if !raw.is_finite() || raw < 0.0 || raw > 10_000_000.0 {
-        0.0
+        None
     } else {
-        raw
+        Some(raw)
     }
 }
 
@@ -697,5 +756,92 @@ mod tests {
         assert_eq!(snap.timeline.len(), 1);
         assert!((snap.timeline[0].max_dpc_us - 1450.0).abs() < 0.01);
         assert!((snap.timeline[0].latency_us - 112.0).abs() < 0.01);
+
+        // Snapshot without new monitor events reuses the exact same Arc allocation
+        let snap2 = agg.publish_snapshot(SessionState::Running, 1.5);
+        assert!(Arc::ptr_eq(&snap.monitor_events, &snap2.monitor_events));
+    }
+
+    #[test]
+    fn discards_invalid_outliers_and_updates_placeholders_and_unloads() {
+        let cfg = AppConfig::default();
+        let drivers = vec![DriverRow {
+            file_name: "old.sys".into(),
+            base_address: 0xFFFF_F800_1000,
+            ..Default::default()
+        }];
+        let ranges = vec![DriverRange {
+            base: 0xFFFF_F800_1000,
+            end: 0xFFFF_F800_5000,
+            driver_idx: 0,
+        }];
+        let cpus = vec![CpuRow {
+            cpu_index: 0,
+            monitored: true,
+            ..Default::default()
+        }];
+
+        let mut agg = MetricsAggregator::new(
+            cfg,
+            BackendKind::UserModeEtwAndProbe,
+            true,
+            SystemInfo::default(),
+            CpuSpeedCheck::default(),
+            drivers,
+            ranges,
+            Vec::new(),
+            cpus,
+            HashMap::new(),
+        );
+
+        // Outliers must be discarded, not counted as 0.0 us
+        agg.ingest_batch(
+            &[
+                RawKernelEvent::Dpc {
+                    cpu_index: 0,
+                    routine_addr: 0xFFFF_F800_2000,
+                    duration_us: f64::NAN,
+                },
+                RawKernelEvent::Dpc {
+                    cpu_index: 0,
+                    routine_addr: 0xFFFF_F800_2000,
+                    duration_us: 20_000_000.0,
+                },
+                RawKernelEvent::HardPagefault {
+                    cpu_index: 0,
+                    process_id: Some(777),
+                    thread_id: 888,
+                    virtual_addr: 0x1000,
+                    duration_us: 500.0,
+                    byte_count: 4096,
+                },
+                // ProcessStart arrives after HPF placeholder ("PID 777")
+                RawKernelEvent::ProcessStart {
+                    process_id: 777,
+                    image_name: "synth.exe".into(),
+                },
+                // Unload old.sys and load new.sys at the same address
+                RawKernelEvent::KernelImageUnload {
+                    base_address: 0xFFFF_F800_1000,
+                },
+                RawKernelEvent::KernelImageLoad {
+                    base_address: 0xFFFF_F800_1000,
+                    image_size: 0x4000,
+                    file_path: r"\SystemRoot\System32\drivers\new.sys".into(),
+                },
+                RawKernelEvent::Dpc {
+                    cpu_index: 0,
+                    routine_addr: 0xFFFF_F800_2000,
+                    duration_us: 300.0,
+                },
+            ],
+            1.0,
+        );
+
+        let snap = agg.publish_snapshot(SessionState::Running, 1.0);
+        assert_eq!(snap.total_dpc_count, 1);
+        assert_eq!(snap.dpc_buckets.lt_250, 0);
+        assert_eq!(snap.highest_dpc_driver, "new.sys");
+        assert_eq!(snap.hardest_hit_process, "synth.exe");
     }
 }

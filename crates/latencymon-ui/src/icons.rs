@@ -7,6 +7,12 @@ use std::sync::Arc;
 /// Builds a map of lowercased executable path -> cached 16x16 native Windows shell icon (`RenderImage`).
 /// Intended to run on a background thread so UI frames never stall on Win32 shell/GDI queries.
 pub fn extract_process_icons(paths: &[String]) -> HashMap<String, Arc<RenderImage>> {
+    #[cfg(windows)]
+    let com_initialized = unsafe {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok()
+    };
+
     let mut out = HashMap::new();
     for path in paths {
         let trimmed = path.trim();
@@ -21,6 +27,14 @@ pub fn extract_process_icons(paths: &[String]) -> HashMap<String, Arc<RenderImag
             out.insert(key, img);
         }
     }
+
+    #[cfg(windows)]
+    if com_initialized {
+        unsafe {
+            windows::Win32::System::Com::CoUninitialize();
+        }
+    }
+
     out
 }
 
@@ -73,10 +87,15 @@ fn extract_small_icon_render_image(path: &str) -> Option<Arc<RenderImage>> {
                 GetObjectW(
                     icon_info.hbmColor.into(),
                     std::mem::size_of::<BITMAP>() as i32,
-                    Some(&mut bm as *mut _ as *mut core::ffi::c_void),
+                    Some((&mut bm as *mut BITMAP).cast::<core::ffi::c_void>()),
                 )
             };
-            if got > 0 && bm.bmWidth > 0 && bm.bmHeight > 0 && bm.bmWidth <= 128 && bm.bmHeight <= 128 {
+            if got > 0
+                && bm.bmWidth > 0
+                && bm.bmHeight > 0
+                && bm.bmWidth <= 128
+                && bm.bmHeight <= 128
+            {
                 let w = bm.bmWidth as u32;
                 let h = bm.bmHeight as u32;
                 let mut bi = BITMAPINFO {
@@ -100,7 +119,7 @@ fn extract_small_icon_render_image(path: &str) -> Option<Arc<RenderImage>> {
                         icon_info.hbmColor,
                         0,
                         h,
-                        Some(bgra.as_mut_ptr() as *mut core::ffi::c_void),
+                        Some(bgra.as_mut_ptr().cast::<core::ffi::c_void>()),
                         &mut bi,
                         DIB_RGB_COLORS,
                     )
@@ -108,7 +127,8 @@ fn extract_small_icon_render_image(path: &str) -> Option<Arc<RenderImage>> {
 
                 if lines > 0 {
                     // If legacy icon has all-zero alpha channel, reconstruct alpha from hbmMask.
-                    let has_alpha = bgra.chunks_exact(4).any(|px| px[3] != 0);
+                    let (px_chunks, _) = bgra.as_chunks::<4>();
+                    let has_alpha = px_chunks.iter().any(|px| px[3] != 0);
                     if !has_alpha && !icon_info.hbmMask.0.is_null() {
                         let mut mask_bgra = vec![0u8; (w * h * 4) as usize];
                         let mask_lines = unsafe {
@@ -117,20 +137,20 @@ fn extract_small_icon_render_image(path: &str) -> Option<Arc<RenderImage>> {
                                 icon_info.hbmMask,
                                 0,
                                 h,
-                                Some(mask_bgra.as_mut_ptr() as *mut core::ffi::c_void),
+                                Some(mask_bgra.as_mut_ptr().cast::<core::ffi::c_void>()),
                                 &mut bi,
                                 DIB_RGB_COLORS,
                             )
                         };
+                        let (dst_chunks, _) = bgra.as_chunks_mut::<4>();
                         if mask_lines > 0 {
-                            for (dst, m) in
-                                bgra.chunks_exact_mut(4).zip(mask_bgra.chunks_exact(4))
-                            {
+                            let (mask_chunks, _) = mask_bgra.as_chunks::<4>();
+                            for (dst, m) in dst_chunks.iter_mut().zip(mask_chunks.iter()) {
                                 // Mask pixel 0 = opaque, non-zero = transparent
                                 dst[3] = if m[0] == 0 { 255 } else { 0 };
                             }
                         } else {
-                            for dst in bgra.chunks_exact_mut(4) {
+                            for dst in dst_chunks {
                                 dst[3] = 255;
                             }
                         }

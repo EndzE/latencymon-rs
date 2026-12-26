@@ -3,8 +3,6 @@ use crate::portable::PortablePaths;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-pub const SUPPORTED_SCALES: &[u16] = &[60, 70, 75, 80, 90, 100, 125, 150];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeKind {
@@ -160,7 +158,6 @@ impl Default for GeneralConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EtwConfig {
-    pub max_file_size_mb: u32,
     pub min_buffers: u32,
     pub max_buffers: u32,
     pub buffer_size_kb: u32,
@@ -169,7 +166,6 @@ pub struct EtwConfig {
 impl Default for EtwConfig {
     fn default() -> Self {
         Self {
-            max_file_size_mb: 32,
             min_buffers: 16,
             max_buffers: 64,
             buffer_size_kb: 32,
@@ -282,7 +278,6 @@ impl AppConfig {
         self.etw.buffer_size_kb = self.etw.buffer_size_kb.clamp(4, 1024);
         self.etw.min_buffers = self.etw.min_buffers.clamp(2, 512);
         self.etw.max_buffers = self.etw.max_buffers.clamp(self.etw.min_buffers, 1024);
-        self.etw.max_file_size_mb = self.etw.max_file_size_mb.clamp(1, 2048);
         self.monitor.max_events = self.monitor.max_events.clamp(1_000, 500_000);
     }
 }

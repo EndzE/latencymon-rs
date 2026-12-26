@@ -1,0 +1,190 @@
+name: Release
+
+# Builds and publishes portable Windows x64 release assets whenever a v* tag is pushed.
+# Example:
+#   1. Bump [workspace.package] version in Cargo.toml (e.g. 0.2.0) and refresh Cargo.lock
+#   2. Commit, tag `v0.2.0`, and push: git push origin main --follow-tags
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-windows:
+    name: Build & publish Windows x64 portable release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify tag matches Cargo.toml version
+        id: version
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $match = Select-String -Path Cargo.toml -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $match) {
+            Write-Output "::error::Could not find workspace version in Cargo.toml"
+            exit 1
+          }
+          $cargoVersion = $match.Matches[0].Groups[1].Value
+          if ($tag -ne "v$cargoVersion") {
+            Write-Output "::error::Tag '$tag' does not match Cargo.toml version '$cargoVersion' (expected 'v$cargoVersion')"
+            exit 1
+          }
+          $prerelease = if ($cargoVersion -match '-') { 'true' } else { 'false' }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "version=$cargoVersion" >> $env:GITHUB_OUTPUT
+          "prerelease=$prerelease" >> $env:GITHUB_OUTPUT
+          Write-Host "Releasing LatencyMon-RS $tag (prerelease=$prerelease)"
+
+      - name: Exclude build paths from Windows Defender
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", $env:RUNNER_TEMP
+          } catch {
+            Write-Warning "Defender exclusion skipped: $_"
+          }
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace --no-default-features --locked
+
+      - name: Build portable release binary
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --release --locked --bin latencymon-rs
+
+      - name: Package portable ZIP, standalone EXE, and SHA256SUMS
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          $exeSrc = "target/release/latencymon-rs.exe"
+          if (-not (Test-Path $exeSrc)) {
+            throw "Expected release binary not found at $exeSrc"
+          }
+
+          $distDir = "dist"
+          $stageRoot = "dist/stage/latencymon-rs"
+          New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
+
+          Copy-Item $exeSrc -Destination "$stageRoot/latencymon-rs.exe"
+          Copy-Item "LICENSE" -Destination "$stageRoot/LICENSE"
+          Copy-Item "README.md" -Destination "$stageRoot/README.md"
+
+          $zipName = "latencymon-rs-$env:TAG-windows-x86_64-portable.zip"
+          $zipPath = Join-Path $distDir $zipName
+          Compress-Archive -Path $stageRoot -DestinationPath $zipPath -CompressionLevel Optimal -Force
+
+          $standalonePath = Join-Path $distDir "latencymon-rs.exe"
+          Copy-Item $exeSrc -Destination $standalonePath
+
+          # Smoke check: verify archive extracts cleanly and contains expected files
+          $verifyDir = Join-Path $env:RUNNER_TEMP "verify-portable"
+          if (Test-Path $verifyDir) { Remove-Item -Recurse -Force $verifyDir }
+          Expand-Archive -Path $zipPath -DestinationPath $verifyDir
+          foreach ($f in @("latencymon-rs/latencymon-rs.exe", "latencymon-rs/LICENSE", "latencymon-rs/README.md")) {
+            $p = Join-Path $verifyDir $f
+            if (-not (Test-Path $p) -or (Get-Item $p).Length -eq 0) {
+              throw "Smoke check failed: missing or empty file in archive: $f"
+            }
+          }
+
+          # Write BOM-free UTF-8 SHA256SUMS.txt with LF line endings
+          $assets = @($zipPath, $standalonePath)
+          $lines = foreach ($asset in $assets) {
+            $hash = (Get-FileHash -Path $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $(Split-Path -Leaf $asset)"
+          }
+          $sumsPath = Join-Path (Resolve-Path $distDir) "SHA256SUMS.txt"
+          [System.IO.File]::WriteAllText($sumsPath, (($lines -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
+
+          Write-Host "Packaged artifacts:"
+          Get-ChildItem $distDir -File | Format-Table Name, Length
+          Write-Host "SHA256SUMS.txt:"
+          Get-Content $sumsPath
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/latencymon-rs-*-windows-x86_64-portable.zip
+            dist/latencymon-rs.exe
+
+      - name: Generate release notes
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          $zipName = "latencymon-rs-$env:TAG-windows-x86_64-portable.zip"
+          $notes = [System.Text.StringBuilder]::new()
+          [void]$notes.AppendLine("### Downloads (Windows 10 1803+ / Windows 11, x64)")
+          [void]$notes.AppendLine("")
+          [void]$notes.AppendLine("- **``$zipName``** — Portable bundle (``latencymon-rs.exe``, ``README.md``, ``LICENSE``). Extract anywhere and run.")
+          [void]$notes.AppendLine("- **``latencymon-rs.exe``** — Standalone portable executable.")
+          [void]$notes.AppendLine("- **``SHA256SUMS.txt``** — SHA-256 checksums for verifying downloads (build provenance attestations are also attached).")
+          [void]$notes.AppendLine("")
+          [void]$notes.AppendLine("> [!NOTE]")
+          [void]$notes.AppendLine("> Binaries are not code-signed, so Windows SmartScreen may show *""Windows protected your PC""* — choose **More info -> Run anyway**. Administrator privileges are required for Windows kernel ETW tracing.")
+
+          $allTags = @(git tag --list 'v*' --sort=-version:refname)
+          $prevTag = $allTags | Where-Object { $_ -ne $env:TAG -and $_ -notmatch '-' } | Select-Object -First 1
+
+          if ($prevTag) {
+            $commits = @(git log --no-merges --pretty=format:"- %s (%h)" "$prevTag..$env:TAG")
+            if ($commits.Count -gt 0) {
+              [void]$notes.AppendLine("")
+              [void]$notes.AppendLine("### Changes since $prevTag")
+              [void]$notes.AppendLine("")
+              foreach ($line in $commits) {
+                [void]$notes.AppendLine($line)
+              }
+            }
+            [void]$notes.AppendLine("")
+            [void]$notes.AppendLine("**Full Changelog**: https://github.com/$env:REPO/compare/$prevTag...$env:TAG")
+          }
+
+          $notesPath = Join-Path (Resolve-Path "dist") "release-notes.md"
+          [System.IO.File]::WriteAllText($notesPath, $notes.ToString(), [System.Text.UTF8Encoding]::new($false))
+          Get-Content $notesPath
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          PRERELEASE: ${{ steps.version.outputs.prerelease }}
+        run: |
+          $ghArgs = @(
+            "release", "create", $env:TAG,
+            "dist/latencymon-rs-$env:TAG-windows-x86_64-portable.zip",
+            "dist/latencymon-rs.exe",
+            "dist/SHA256SUMS.txt",
+            "--title", "LatencyMon-RS $env:TAG",
+            "--notes-file", "dist/release-notes.md",
+            "--verify-tag"
+          )
+          if ($env:PRERELEASE -eq "true") {
+            $ghArgs += "--prerelease"
+          }
+          gh @ghArgs

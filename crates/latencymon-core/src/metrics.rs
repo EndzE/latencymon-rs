@@ -1,6 +1,7 @@
-use crate::config::MeasuringMethod;
 use crate::conclusion::Conclusion;
+use crate::config::MeasuringMethod;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 /// Standard LatencyMon microsecond bucket boundaries.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -242,7 +243,12 @@ impl CoreEfficiency {
 
 #[derive(Debug, Clone, Default)]
 pub struct CpuRow {
+    /// Contiguous logical processor index (`0..total_logical_cpus`), matching ETW `ProcessorIndex`.
     pub cpu_index: u32,
+    /// Windows processor group index (`0` on <= 64-CPU systems).
+    pub group: u16,
+    /// Processor number within `group` (`0..63`).
+    pub group_number: u8,
     pub monitored: bool,
     pub efficiency: CoreEfficiency,
     pub isr_count: u64,
@@ -351,7 +357,7 @@ pub struct SessionSnapshot {
     pub processes: Vec<ProcessRow>,
     pub cpus: Vec<CpuRow>,
     pub timeline: Vec<TimelinePoint>,
-    pub monitor_events: Vec<MonitorEvent>,
+    pub monitor_events: Arc<Vec<Arc<MonitorEvent>>>,
 
     pub etw_stats: EtwSessionStats,
     pub conclusion: Conclusion,
@@ -394,7 +400,7 @@ impl Default for SessionSnapshot {
             processes: Vec::new(),
             cpus: Vec::new(),
             timeline: Vec::new(),
-            monitor_events: Vec::new(),
+            monitor_events: Arc::new(Vec::new()),
             etw_stats: EtwSessionStats::default(),
             conclusion: Conclusion::idle(),
         };

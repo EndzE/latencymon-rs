@@ -36,6 +36,9 @@ pub enum RawKernelEvent {
         image_size: u64,
         file_path: String,
     },
+    KernelImageUnload {
+        base_address: u64,
+    },
     /// Exact kernel-to-user-process scheduling wakeup latency (`ReadyThread` -> `CSwitch`)
     /// measured on our dedicated `TIME_CRITICAL` probe thread via raw ETW QPC timestamps.
     ProcessWakeupLatency {

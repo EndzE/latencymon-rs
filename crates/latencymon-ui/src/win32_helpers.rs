@@ -1,17 +1,99 @@
 use std::path::Path;
 
-/// Opens Windows File Explorer with the target file selected (`/select,<path>`).
+/// Resolves this process's own top-level visible window `HWND`, never returning a window
+/// belonging to another process.
+#[cfg(windows)]
+fn find_own_window_hwnd() -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
+    };
+    use windows::core::BOOL;
+
+    unsafe {
+        let cur_pid = GetCurrentProcessId();
+
+        // Fast path: foreground window belongs to us.
+        let fg = GetForegroundWindow();
+        if !fg.0.is_null() {
+            let mut fg_pid = 0u32;
+            let _ = GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+            if fg_pid == cur_pid {
+                return Some(fg);
+            }
+        }
+
+        // Fallback: enumerate visible top-level windows belonging to this process.
+        struct SearchState {
+            pid: u32,
+            found: HWND,
+        }
+
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let state = unsafe { &mut *(lparam.0 as *mut SearchState) };
+            let mut win_pid = 0u32;
+            unsafe {
+                let _ = GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
+                if win_pid == state.pid && IsWindowVisible(hwnd).as_bool() {
+                    state.found = hwnd;
+                    return BOOL(0); // stop enumeration
+                }
+            }
+            BOOL(1)
+        }
+
+        let mut state = SearchState {
+            pid: cur_pid,
+            found: HWND(std::ptr::null_mut()),
+        };
+        let _ = EnumWindows(
+            Some(enum_proc),
+            LPARAM((&mut state as *mut SearchState) as isize),
+        );
+        if !state.found.0.is_null() {
+            Some(state.found)
+        } else {
+            None
+        }
+    }
+}
+
+/// Opens Windows File Explorer with the target file selected.
+/// Uses `SHOpenFolderAndSelectItems` (safe for paths containing commas/special characters)
+/// with a fallback to `explorer.exe /select,...`.
 pub fn open_in_explorer(path: &str) {
     if path.trim().is_empty() {
         return;
     }
     #[cfg(windows)]
     {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
         use std::os::windows::process::CommandExt;
-        let normalized = normalize_nt_path(path);
-        let _ = std::process::Command::new("explorer.exe")
-            .raw_arg(format!("/select,\"{normalized}\""))
-            .spawn();
+        use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+        use windows::core::PCWSTR;
+
+        let normalized = latencymon_sysinfo::normalize_nt_path(path);
+        let wide: Vec<u16> = OsStr::new(&normalized).encode_wide().chain([0]).collect();
+
+        let opened_via_shell = unsafe {
+            let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
+            if !pidl.is_null() {
+                let ok = SHOpenFolderAndSelectItems(pidl, None, 0).is_ok();
+                ILFree(Some(pidl));
+                ok
+            } else {
+                false
+            }
+        };
+
+        if !opened_via_shell {
+            let sanitized = normalized.replace('"', "");
+            let _ = std::process::Command::new("explorer.exe")
+                .raw_arg(format!("/select,\"{sanitized}\""))
+                .spawn();
+        }
     }
 }
 
@@ -28,7 +110,7 @@ pub fn show_file_properties(path: &str) {
         use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
         use windows::core::PCWSTR;
 
-        let normalized = normalize_nt_path(path);
+        let normalized = latencymon_sysinfo::normalize_nt_path(path);
         if !Path::new(&normalized).exists() {
             return;
         }
@@ -48,18 +130,20 @@ pub fn show_file_properties(path: &str) {
     }
 }
 
-/// Toggles native Win32 Always-On-Top on the active foreground window of this process.
+/// Toggles native Win32 Always-On-Top on this process's own window.
 pub fn set_active_window_topmost(topmost: bool) {
     #[cfg(windows)]
     {
         use windows::Win32::UI::WindowsAndMessaging::{
-            GetForegroundWindow, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOSIZE, SetWindowPos,
+            HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
         };
-        unsafe {
-            let hwnd = GetForegroundWindow();
-            if !hwnd.0.is_null() {
-                let insert_after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        if let Some(hwnd) = find_own_window_hwnd() {
+            unsafe {
+                let insert_after = if topmost {
+                    HWND_TOPMOST
+                } else {
+                    HWND_NOTOPMOST
+                };
                 let _ = SetWindowPos(
                     hwnd,
                     Some(insert_after),
@@ -78,8 +162,8 @@ pub fn set_active_window_topmost(topmost: bool) {
     }
 }
 
-/// Captures the active foreground window of this process into a standard 32-bit bottom-up
-/// `CF_DIB` bitmap and places it on the Windows clipboard.
+/// Captures this process's own window into a standard 32-bit bottom-up `CF_DIB` bitmap
+/// and places it on the Windows clipboard.
 pub fn copy_window_screenshot_to_clipboard() -> Result<(i32, i32), String> {
     #[cfg(windows)]
     {
@@ -95,18 +179,15 @@ pub fn copy_window_screenshot_to_clipboard() -> Result<(i32, i32), String> {
         use windows::Win32::System::Memory::{
             GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
         };
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetForegroundWindow, GetWindowRect, PW_RENDERFULLCONTENT,
-        };
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PW_RENDERFULLCONTENT};
 
         const CF_DIB_FMT: u32 = 8;
 
-        unsafe {
-            let hwnd = GetForegroundWindow();
-            if hwnd.0.is_null() {
-                return Err("No active window found to capture.".into());
-            }
+        let Some(hwnd) = find_own_window_hwnd() else {
+            return Err("Could not locate LatencyMon-RS window to capture.".into());
+        };
 
+        unsafe {
             let mut rect = RECT::default();
             if GetWindowRect(hwnd, &mut rect).is_err() {
                 return Err("GetWindowRect failed.".into());
@@ -183,7 +264,7 @@ pub fn copy_window_screenshot_to_clipboard() -> Result<(i32, i32), String> {
                 }
             };
 
-            let dst = GlobalLock(hglobal) as *mut u8;
+            let dst = GlobalLock(hglobal).cast::<u8>();
             if dst.is_null() {
                 let _ = GlobalFree(Some(hglobal));
                 SelectObject(mem_dc, old_obj);
@@ -194,12 +275,12 @@ pub fn copy_window_screenshot_to_clipboard() -> Result<(i32, i32), String> {
             }
 
             std::ptr::copy_nonoverlapping(
-                &header as *const BITMAPINFOHEADER as *const u8,
+                (&header as *const BITMAPINFOHEADER).cast::<u8>(),
                 dst,
                 header_bytes,
             );
             std::ptr::copy_nonoverlapping(
-                bits_ptr as *const u8,
+                bits_ptr.cast::<u8>(),
                 dst.add(header_bytes),
                 pixel_bytes,
             );
@@ -231,16 +312,4 @@ pub fn copy_window_screenshot_to_clipboard() -> Result<(i32, i32), String> {
     {
         Err("Window screenshot capture is only supported on Windows.".into())
     }
-}
-
-fn normalize_nt_path(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix(r"\SystemRoot\") {
-        let win_dir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-        return format!(r"{win_dir}\{rest}");
-    }
-    if let Some(rest) = trimmed.strip_prefix(r"\??\") {
-        return rest.to_string();
-    }
-    trimmed.to_string()
 }

@@ -47,30 +47,38 @@ impl Conclusion {
                 "CPU throttling detected: check Windows Power Plan (High/Ultimate Performance) and BIOS C-states / thermal limits.".into(),
             );
         }
-        if severe_dpc || warn_dpc {
-            if !snap.highest_dpc_driver.is_empty() {
-                recommendations.push(format!(
-                    "Highest DPC spike ({:.3} ms) was reported by {}. Try updating or rolling back this driver.",
-                    snap.highest_dpc_us / 1000.0,
-                    snap.highest_dpc_driver
-                ));
-            }
-        }
-        if severe_isr || warn_isr {
-            if !snap.highest_isr_driver.is_empty() {
-                recommendations.push(format!(
-                    "Highest ISR spike ({:.3} ms) was reported by {}. Check IRQ/MSI-X settings or driver updates.",
-                    snap.highest_isr_us / 1000.0,
-                    snap.highest_isr_driver
-                ));
-            }
-        }
-        if warn_hpf && !snap.hardest_hit_process.is_empty() {
+        if (severe_dpc || warn_dpc) && !snap.highest_dpc_driver.is_empty() {
             recommendations.push(format!(
-                "High hard pagefault resolution time ({:.3} ms); heaviest faulting process: {}.",
-                snap.highest_hpf_us / 1000.0,
-                snap.hardest_hit_process
+                "Highest DPC spike ({:.3} ms) was reported by {}. Try updating or rolling back this driver.",
+                snap.highest_dpc_us / 1000.0,
+                snap.highest_dpc_driver
             ));
+        }
+        if (severe_isr || warn_isr) && !snap.highest_isr_driver.is_empty() {
+            recommendations.push(format!(
+                "Highest ISR spike ({:.3} ms) was reported by {}. Check IRQ/MSI-X settings or driver updates.",
+                snap.highest_isr_us / 1000.0,
+                snap.highest_isr_driver
+            ));
+        }
+        if warn_hpf {
+            let culprit = if !snap.highest_hpf_process.is_empty() {
+                &snap.highest_hpf_process
+            } else {
+                &snap.hardest_hit_process
+            };
+            if !culprit.is_empty() {
+                recommendations.push(format!(
+                    "High hard pagefault resolution time ({:.3} ms) incurred by {}; heaviest faulting process overall: {}.",
+                    snap.highest_hpf_us / 1000.0,
+                    culprit,
+                    if snap.hardest_hit_process.is_empty() {
+                        culprit.as_str()
+                    } else {
+                        snap.hardest_hit_process.as_str()
+                    }
+                ));
+            }
         }
 
         if severe_latency || severe_dpc || severe_isr {

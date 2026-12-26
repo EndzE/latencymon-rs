@@ -15,23 +15,20 @@ fn main() -> Result<()> {
 
     // Write diagnostic logs to portable `./data/logs/latencymon-rs.log` only when RUST_LOG is set
     // (keeps `./data/logs/` lazy and avoids spawning any console window).
-    if let Ok(env_log) = std::env::var("RUST_LOG") {
-        if !env_log.trim().is_empty() {
-            if let Ok(logs_dir) = paths.ensure_logs_dir() {
-                if let Ok(file) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(logs_dir.join("latencymon-rs.log"))
-                {
-                    let filter = EnvFilter::new(env_log);
-                    let _ = tracing_subscriber::fmt()
-                        .with_env_filter(filter)
-                        .with_ansi(false)
-                        .with_writer(std::sync::Mutex::new(file))
-                        .try_init();
-                }
-            }
-        }
+    if let Ok(env_log) = std::env::var("RUST_LOG")
+        && !env_log.trim().is_empty()
+        && let Ok(logs_dir) = paths.ensure_logs_dir()
+        && let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(logs_dir.join("latencymon-rs.log"))
+    {
+        let filter = EnvFilter::new(env_log);
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(file))
+            .try_init();
     }
 
     let config = AppConfig::load_or_default(&paths).unwrap_or_else(|err| {

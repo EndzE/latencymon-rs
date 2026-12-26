@@ -11,27 +11,30 @@ use crate::shell::{
 };
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
-use latencymon_core::{AppConfig, PortablePaths, SessionSnapshot};
+use latencymon_core::{AppConfig, EtwSessionStats, PortablePaths, SessionSnapshot};
 
 pub fn run_app(paths: PortablePaths, config: AppConfig) {
     let sys_info = latencymon_sysinfo::collect_basic_system_info();
-    let cpus = latencymon_sysinfo::initial_cpu_rows(
-        sys_info.logical_cpus,
-        &config.cpus.excluded_cpus,
-    );
+    let cpus =
+        latencymon_sysinfo::initial_cpu_rows(sys_info.logical_cpus, &config.cpus.excluded_cpus);
     let is_elevated = latencymon_sysinfo::is_process_elevated();
 
-    let mut initial_snapshot = SessionSnapshot::default();
-    initial_snapshot.system_info = sys_info;
-    initial_snapshot.cpus = cpus;
-    initial_snapshot.is_elevated = is_elevated;
-    initial_snapshot.measuring_method = config.general.measuring_method;
-    initial_snapshot.etw_stats.configured_buffer_size_kb = config.etw.buffer_size_kb;
-    initial_snapshot.etw_stats.configured_min_buffers = config.etw.min_buffers;
-    initial_snapshot.etw_stats.configured_max_buffers = config.etw.max_buffers;
+    let initial_snapshot = SessionSnapshot {
+        system_info: sys_info,
+        cpus,
+        is_elevated,
+        measuring_method: config.general.measuring_method,
+        etw_stats: EtwSessionStats {
+            configured_buffer_size_kb: config.etw.buffer_size_kb,
+            configured_min_buffers: config.etw.min_buffers,
+            configured_max_buffers: config.etw.max_buffers,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
 
-    let win_w = config.appearance.window_width.clamp(900.0, 2560.0);
-    let win_h = config.appearance.window_height.clamp(620.0, 1600.0);
+    let win_w = config.appearance.window_width.clamp(900.0, 3840.0);
+    let win_h = config.appearance.window_height.clamp(620.0, 2160.0);
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)

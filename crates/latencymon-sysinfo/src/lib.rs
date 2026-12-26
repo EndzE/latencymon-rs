@@ -59,6 +59,8 @@ pub fn initial_cpu_rows(logical_cpus: u32, excluded: &[u32]) -> Vec<CpuRow> {
     (0..logical_cpus)
         .map(|idx| CpuRow {
             cpu_index: idx,
+            group: (idx / 64) as u16,
+            group_number: (idx % 64) as u8,
             monitored: !excluded.contains(&idx),
             efficiency: CoreEfficiency::Standard,
             ..Default::default()
@@ -94,7 +96,9 @@ pub fn collect_startup_inventory(
     let total_ram_mb = query_total_ram_mb();
     let active_power_plan = query_active_power_plan();
     let timer_resolution_us = query_timer_resolution_us();
-    let reported_mhz = query_nominal_cpu_mhz(logical_cpus);
+    let reported_mhz = query_processor_power_mhz(logical_cpus)
+        .map(|(max_mhz, _)| max_mhz)
+        .unwrap_or(0);
 
     let (drivers, processes) = if retrieve_drivers_and_processes {
         let (drvs, _resolver) = enumerate_loaded_drivers();
@@ -210,22 +214,22 @@ fn query_windows_os_version() -> (String, String) {
         let (mut major, mut minor, mut build) = (10u32, 0u32, 0u32);
         unsafe {
             let ntdll: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
-            if let Ok(h) = GetModuleHandleW(PCWSTR(ntdll.as_ptr())) {
-                if let Some(p) = GetProcAddress(h, PCSTR(b"RtlGetVersion\0".as_ptr())) {
-                    let rtl_get_version: RtlGetVersionFn = std::mem::transmute(p);
-                    let mut info = RtlOsVersionInfoW {
-                        dw_os_version_info_size: std::mem::size_of::<RtlOsVersionInfoW>() as u32,
-                        dw_major_version: 0,
-                        dw_minor_version: 0,
-                        dw_build_number: 0,
-                        dw_platform_id: 0,
-                        sz_csd_version: [0; 128],
-                    };
-                    if rtl_get_version(&mut info) == 0 {
-                        major = info.dw_major_version;
-                        minor = info.dw_minor_version;
-                        build = info.dw_build_number;
-                    }
+            if let Ok(h) = GetModuleHandleW(PCWSTR(ntdll.as_ptr()))
+                && let Some(p) = GetProcAddress(h, PCSTR(c"RtlGetVersion".as_ptr().cast()))
+            {
+                let rtl_get_version: RtlGetVersionFn = std::mem::transmute(p);
+                let mut info = RtlOsVersionInfoW {
+                    dw_os_version_info_size: std::mem::size_of::<RtlOsVersionInfoW>() as u32,
+                    dw_major_version: 0,
+                    dw_minor_version: 0,
+                    dw_build_number: 0,
+                    dw_platform_id: 0,
+                    sz_csd_version: [0; 128],
+                };
+                if rtl_get_version(&mut info) == 0 {
+                    major = info.dw_major_version;
+                    minor = info.dw_minor_version;
+                    build = info.dw_build_number;
                 }
             }
         }
@@ -247,9 +251,10 @@ fn query_windows_os_version() -> (String, String) {
                 .is_ok()
                     && len >= 2
                 {
-                    let u16s: Vec<u16> = buf[..len as usize]
-                        .chunks_exact(2)
-                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    let (chunks, _) = buf[..len as usize].as_chunks::<2>();
+                    let u16s: Vec<u16> = chunks
+                        .iter()
+                        .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
                         .collect();
                     let end = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
                     return String::from_utf16_lossy(&u16s[..end]).trim().to_string();
@@ -352,10 +357,12 @@ fn query_cpu_topology(excluded_cpus: &[u32]) -> (u32, Vec<CpuRow>) {
                     initial_cpu_rows(logical_fallback, excluded_cpus),
                 );
             }
-            let mut buf = vec![0u8; len as usize];
+            // Use Vec<u64> so the buffer is guaranteed 8-byte aligned for
+            // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX.
+            let mut buf = vec![0u64; (len as usize).div_ceil(8)];
             if GetLogicalProcessorInformationEx(
                 RelationProcessorCore,
-                Some(buf.as_mut_ptr() as *mut SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX),
+                Some(buf.as_mut_ptr().cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>()),
                 &mut len,
             )
             .is_err()
@@ -366,19 +373,22 @@ fn query_cpu_topology(excluded_cpus: &[u32]) -> (u32, Vec<CpuRow>) {
                 );
             }
 
+            let raw_bytes =
+                std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len as usize);
             let mut physical_cores = 0u32;
-            let mut cpu_classes: Vec<(u32, u8)> = Vec::new();
+            // (group, group_number, efficiency_class)
+            let mut cpu_entries: Vec<(u16, u8, u8)> = Vec::new();
             let mut offset = 0usize;
 
             // Note: SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX is a variable-length struct whose
             // union size (~80 bytes) is LARGER than an actual RelationProcessorCore record (~48 bytes).
             // Checking `offset + size_of::<...> <= len` drops the final core! Always validate against
             // the 8-byte header (Relationship + Size) and `info.Size` instead.
-            while offset + 8 <= len as usize {
-                let info = &*(buf.as_ptr().add(offset)
+            while offset + 8 <= raw_bytes.len() {
+                let info = &*(raw_bytes.as_ptr().add(offset)
                     as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX);
                 let rec_size = info.Size as usize;
-                if rec_size < 8 || offset + rec_size > len as usize {
+                if rec_size < 8 || offset + rec_size > raw_bytes.len() {
                     break;
                 }
                 if info.Relationship == RelationProcessorCore {
@@ -388,11 +398,10 @@ fn query_cpu_topology(excluded_cpus: &[u32]) -> (u32, Vec<CpuRow>) {
                     let group_count = proc.GroupCount as usize;
                     let masks = std::slice::from_raw_parts(proc.GroupMask.as_ptr(), group_count);
                     for gm in masks {
-                        let base_idx = (gm.Group as u32) * 64;
                         let mask = gm.Mask as u64;
-                        for bit in 0..64u32 {
+                        for bit in 0..64u8 {
                             if (mask & (1u64 << bit)) != 0 {
-                                cpu_classes.push((base_idx + bit, eff_class));
+                                cpu_entries.push((gm.Group, bit, eff_class));
                             }
                         }
                     }
@@ -400,21 +409,25 @@ fn query_cpu_topology(excluded_cpus: &[u32]) -> (u32, Vec<CpuRow>) {
                 offset += rec_size;
             }
 
-            if cpu_classes.is_empty() {
+            if cpu_entries.is_empty() {
                 return (
                     (logical_fallback / 2).max(1),
                     initial_cpu_rows(logical_fallback, excluded_cpus),
                 );
             }
 
-            cpu_classes.sort_unstable_by_key(|&(idx, _)| idx);
-            let min_class = cpu_classes.iter().map(|&(_, c)| c).min().unwrap_or(0);
-            let max_class = cpu_classes.iter().map(|&(_, c)| c).max().unwrap_or(0);
+            // Sort by (group, number) so enumerated indices 0..N match Windows ETW's
+            // contiguous KeGetProcessorIndexFromNumber / BufferContext.ProcessorIndex order.
+            cpu_entries.sort_unstable_by_key(|&(group, num, _)| (group, num));
+            let min_class = cpu_entries.iter().map(|&(_, _, c)| c).min().unwrap_or(0);
+            let max_class = cpu_entries.iter().map(|&(_, _, c)| c).max().unwrap_or(0);
             let is_hybrid = max_class > min_class;
 
-            let rows = cpu_classes
+            let rows = cpu_entries
                 .into_iter()
-                .map(|(idx, eff)| {
+                .enumerate()
+                .map(|(i, (group, group_number, eff))| {
+                    let cpu_index = i as u32;
                     let efficiency = if !is_hybrid {
                         CoreEfficiency::Standard
                     } else if eff == max_class {
@@ -423,8 +436,10 @@ fn query_cpu_topology(excluded_cpus: &[u32]) -> (u32, Vec<CpuRow>) {
                         CoreEfficiency::Efficiency
                     };
                     CpuRow {
-                        cpu_index: idx,
-                        monitored: !excluded_cpus.contains(&idx),
+                        cpu_index,
+                        group,
+                        group_number,
+                        monitored: !excluded_cpus.contains(&cpu_index),
                         efficiency,
                         ..Default::default()
                     }
@@ -443,7 +458,9 @@ fn query_cpu_topology(excluded_cpus: &[u32]) -> (u32, Vec<CpuRow>) {
     }
 }
 
-fn query_nominal_cpu_mhz(logical_cpus: u32) -> u32 {
+/// Queries `(max_nominal_mhz, max_current_mhz)` across logical processors via
+/// `CallNtPowerInformation(ProcessorInformation)`. Shared by startup inventory and CPU speed check.
+pub fn query_processor_power_mhz(logical_cpus: u32) -> Option<(u32, u32)> {
     #[cfg(windows)]
     {
         use windows::Win32::System::Power::{CallNtPowerInformation, ProcessorInformation};
@@ -459,26 +476,31 @@ fn query_nominal_cpu_mhz(logical_cpus: u32) -> u32 {
             current_idle_state: u32,
         }
 
-        let count = logical_cpus.clamp(1, 256) as usize;
+        let detected_cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let count = detected_cpus.max(logical_cpus as usize).clamp(1, 512);
         let mut out = vec![ProcessorPowerInformation::default(); count];
         let status = unsafe {
             CallNtPowerInformation(
                 ProcessorInformation,
                 None,
                 0,
-                Some(out.as_mut_ptr() as *mut core::ffi::c_void),
+                Some(out.as_mut_ptr().cast::<core::ffi::c_void>()),
                 (out.len() * std::mem::size_of::<ProcessorPowerInformation>()) as u32,
             )
         };
         if status.0 == 0 {
-            return out.iter().map(|p| p.max_mhz).max().unwrap_or(0);
+            let max_mhz = out.iter().map(|p| p.max_mhz).max().unwrap_or(0);
+            let current_mhz = out.iter().map(|p| p.current_mhz).max().unwrap_or(0);
+            return Some((max_mhz, current_mhz));
         }
-        0
+        None
     }
     #[cfg(not(windows))]
     {
         let _ = logical_cpus;
-        0
+        None
     }
 }
 
@@ -512,9 +534,10 @@ fn query_active_power_plan() -> String {
             )
             .is_ok()
             {
-                let u16s: Vec<u16> = buf[..buf_size as usize]
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                let (chunks, _) = buf[..buf_size as usize].as_chunks::<2>();
+                let u16s: Vec<u16> = chunks
+                    .iter()
+                    .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
                     .collect();
                 let end = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
                 return String::from_utf16_lossy(&u16s[..end]).trim().to_string();
@@ -540,7 +563,7 @@ fn query_timer_resolution_us() -> Option<f64> {
         unsafe {
             let ntdll: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
             let h = GetModuleHandleW(PCWSTR(ntdll.as_ptr())).ok()?;
-            let p = GetProcAddress(h, PCSTR(b"NtQueryTimerResolution\0".as_ptr()))?;
+            let p = GetProcAddress(h, PCSTR(c"NtQueryTimerResolution".as_ptr().cast()))?;
             let f: NtQueryTimerResolutionFn = std::mem::transmute(p);
             let (mut min, mut max, mut cur) = (0u32, 0u32, 0u32);
             if f(&mut min, &mut max, &mut cur) == 0 && cur > 0 {

@@ -9,6 +9,7 @@ use std::path::Path;
 /// `csrss.exe`, `lsass.exe`, and `MsMpEng.exe` where `OpenProcess` returns `ACCESS_DENIED`.
 #[cfg(windows)]
 fn query_image_path_via_nt(pid: u32) -> Option<String> {
+    use std::sync::OnceLock;
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows::core::{PCSTR, PCWSTR};
 
@@ -35,11 +36,18 @@ fn query_image_path_via_nt(pid: u32) -> Option<String> {
     const SYSTEM_PROCESS_ID_INFORMATION: u32 = 88;
     const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
 
+    static NT_QUERY_FN: OnceLock<Option<NtQuerySystemInformationFn>> = OnceLock::new();
+
     unsafe {
-        let ntdll_name: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
-        let h_ntdll = GetModuleHandleW(PCWSTR(ntdll_name.as_ptr())).ok()?;
-        let proc_addr = GetProcAddress(h_ntdll, PCSTR(b"NtQuerySystemInformation\0".as_ptr()))?;
-        let nt_query: NtQuerySystemInformationFn = std::mem::transmute(proc_addr);
+        let nt_query = (*NT_QUERY_FN.get_or_init(|| {
+            let ntdll_name: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+            let h_ntdll = GetModuleHandleW(PCWSTR(ntdll_name.as_ptr())).ok()?;
+            let proc_addr =
+                GetProcAddress(h_ntdll, PCSTR(c"NtQuerySystemInformation".as_ptr().cast()))?;
+            let f: NtQuerySystemInformationFn =
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, NtQuerySystemInformationFn>(proc_addr);
+            Some(f)
+        }))?;
 
         let mut buf: Vec<u16> = vec![0u16; 512];
         for _ in 0..3 {
@@ -182,10 +190,10 @@ pub fn enumerate_running_processes() -> Vec<ProcessRow> {
                         }
 
                         // 2. Kernel PID-info fallback (works for PPL / SYSTEM svchost.exe without OpenProcess)
-                        if full_path.is_empty() {
-                            if let Some(nt_path) = query_image_path_via_nt(pid) {
-                                full_path = nt_path;
-                            }
+                        if full_path.is_empty()
+                            && let Some(nt_path) = query_image_path_via_nt(pid)
+                        {
+                            full_path = nt_path;
                         }
 
                         // 3. System32 fallback for protected Windows executables
@@ -219,19 +227,17 @@ pub fn enumerate_running_processes() -> Vec<ProcessRow> {
 
         for (pid, image_name, mut full_path) in raw_entries {
             // 4. Sibling fallback: if another instance of the exact same exe resolved, inherit its path
-            if full_path.is_empty() && pid > 4 {
-                if let Some(sibling_path) = known_paths_by_name.get(&image_name.to_ascii_lowercase())
-                {
-                    full_path = sibling_path.clone();
-                }
+            if full_path.is_empty()
+                && pid > 4
+                && let Some(sibling_path) = known_paths_by_name.get(&image_name.to_ascii_lowercase())
+            {
+                full_path = sibling_path.clone();
             }
 
             let meta = if !full_path.is_empty() {
                 pe_cache.get_or_read(&full_path)
-            } else if let Some(pseudo) = known_pseudo_process_meta(pid, &image_name) {
-                pseudo
             } else {
-                PeVersionMetadata::default()
+                known_pseudo_process_meta(pid, &image_name).unwrap_or_default()
             };
 
             processes.push(ProcessRow {

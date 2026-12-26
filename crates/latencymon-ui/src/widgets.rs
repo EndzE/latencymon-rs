@@ -254,8 +254,7 @@ pub fn render_spike_timeline(
                 "Timeline paused — click Resume to plot live spikes".into()
             } else if points.is_empty() {
                 "Waiting for live telemetry — press Start (Ctrl+M) to stream spikes".into()
-            } else {
-                let last = points.last().unwrap();
+            } else if let Some(last) = points.last() {
                 let prefix = if paused { "Paused" } else { "Latest" };
                 format!(
                     "{prefix} ({:.1}s) | Latency: {:.1} µs | DPC max: {:.1} µs | ISR max: {:.1} µs | HPFs: {}",
@@ -265,6 +264,8 @@ pub fn render_spike_timeline(
                     last.max_isr_us,
                     last.hard_pagefaults
                 )
+            } else {
+                String::new()
             }
         });
 

@@ -19,21 +19,71 @@ impl DisplayFilter {
         self.exclude.clear();
     }
 
-    pub fn matches(&self, haystack: &str) -> bool {
-        let lower = haystack.to_ascii_lowercase();
-
-        let include_terms: Vec<String> = split_terms(&self.include);
-        if !include_terms.is_empty() && !include_terms.iter().any(|t| lower.contains(t.as_str())) {
-            return false;
+    pub fn compile(&self) -> CompiledDisplayFilter {
+        CompiledDisplayFilter {
+            include_terms: split_terms(&self.include),
+            exclude_terms: split_terms(&self.exclude),
         }
-
-        let exclude_terms: Vec<String> = split_terms(&self.exclude);
-        if exclude_terms.iter().any(|t| lower.contains(t.as_str())) {
-            return false;
-        }
-
-        true
     }
+
+    pub fn matches(&self, haystack: &str) -> bool {
+        self.compile().matches(haystack)
+    }
+}
+
+/// Pre-parsed inclusion/exclusion filter avoiding repeated allocations when scanning large tables.
+#[derive(Debug, Clone, Default)]
+pub struct CompiledDisplayFilter {
+    include_terms: Vec<String>,
+    exclude_terms: Vec<String>,
+}
+
+impl CompiledDisplayFilter {
+    pub fn is_active(&self) -> bool {
+        !self.include_terms.is_empty() || !self.exclude_terms.is_empty()
+    }
+
+    /// Matches against any number of field slices without allocating a concatenated string.
+    pub fn matches_fields(&self, fields: &[&str], quick_query_lower: &str) -> bool {
+        if !self.include_terms.is_empty()
+            && !self
+                .include_terms
+                .iter()
+                .any(|term| fields.iter().any(|f| contains_ascii_ci(f, term)))
+        {
+            return false;
+        }
+
+        if self
+            .exclude_terms
+            .iter()
+            .any(|term| fields.iter().any(|f| contains_ascii_ci(f, term)))
+        {
+            return false;
+        }
+
+        quick_query_lower.is_empty()
+            || fields
+                .iter()
+                .any(|f| contains_ascii_ci(f, quick_query_lower))
+    }
+
+    pub fn matches(&self, haystack: &str) -> bool {
+        self.matches_fields(&[haystack], "")
+    }
+}
+
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len())
+        .any(|w| w.iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b))
 }
 
 fn split_terms(raw: &str) -> Vec<String> {

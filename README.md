@@ -68,7 +68,7 @@ All settings can be edited in **Options** (`Ctrl+,`) or directly in `data/config
 
 - **`[appearance]`**: `theme` (`"dark"` default, `"sapphire"`, `"light"`, `"system"`), `ui_scale_percent` (`100`, range `60`–`150`), `show_grid_lines` (`true`), `stay_on_top` (`false`), window geometry.
 - **`[general]`**: `measuring_method` (`"interrupt_to_user_process"` default, `"kernel_timer"`, `"none"`), `measuring_mode` (`"run_once_anywhere"` default, `"run_on_each_cpu_strict"`), `measuring_interval_ms` (`10`), `auto_sort_drivers` (`true`), `auto_sort_processes` (`true`), `auto_start_analysis` (`false`), `auto_start_live_timeline` (`true`), `stop_on_lost_buffers` (`true`), `perform_cpu_speed_check` (`true`).
-- **`[etw]`**: `buffer_size_kb` (`32`), `min_buffers` (`16`), `max_buffers` (`64`), `max_file_size_mb` (`32`). When the scheduler probe is active, LatencyMon-RS raises the runtime floor to 64 KB buffers (32 min / 128 max) to prevent dropped events.
+- **`[etw]`**: `buffer_size_kb` (`32`), `min_buffers` (`16`), `max_buffers` (`64`). When the scheduler probe is active, LatencyMon-RS raises the runtime floor to 64 KB buffers (32 min / 128 max) to prevent dropped events.
 - **`[cpus]`**: `excluded_cpus` (`[]` default, monitoring all logical CPUs).
 - **`[monitor]`**: `enabled` (`false`), `record_dpcs` (`true`), `min_dpc_us` (`100`), `record_isrs` (`false`), `min_isr_us` (`100`), `record_hard_pagefaults` (`true`), `max_events` (`100000`).
 
@@ -90,13 +90,13 @@ Requires the Rust toolchain (edition 2024) on Windows 10/11 x64 with MSVC build 
 
 ```powershell
 # Run workspace tests (no UAC prompt)
-cargo test --workspace --no-default-features --features no-uac-manifest
+cargo test --workspace --no-default-features
 
 # Build the portable release binary (embeds requireAdministrator UAC manifest)
 cargo build --release --bin latencymon-rs
 ```
 
-The compiled binary is written to `target\release\latencymon-rs.exe`. For non-elevated UI development without triggering UAC, build with `--no-default-features --features no-uac-manifest`.
+The compiled binary is written to `target\release\latencymon-rs.exe`. For non-elevated UI development without triggering UAC, build with `--no-default-features`.
 
 </details>
 

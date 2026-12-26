@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 
@@ -46,13 +46,10 @@ description = "Clean-room portable Rust + GPUI reimplementation of LatencyMon"
 [features]
 default = ["uac-manifest"]
 uac-manifest = []
-no-uac-manifest = []
 
 [dependencies]
 latencymon-core.workspace = true
-latencymon-sysinfo.workspace = true
 latencymon-etw.workspace = true
-latencymon-probe.workspace = true
 latencymon-ui.workspace = true
 anyhow.workspace = true
 tracing.workspace = true

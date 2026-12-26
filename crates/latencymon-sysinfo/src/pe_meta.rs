@@ -29,10 +29,10 @@ pub fn normalize_nt_path(raw: &str) -> String {
     }
     if trimmed.starts_with(r"\Device\") {
         for (dev_prefix, drive) in device_drive_map() {
-            if let Some(rest) = strip_prefix_ascii_ci(trimmed, dev_prefix) {
-                if rest.is_empty() || rest.starts_with('\\') {
-                    return format!("{drive}{rest}");
-                }
+            if let Some(rest) = strip_prefix_ascii_ci(trimmed, dev_prefix)
+                && (rest.is_empty() || rest.starts_with('\\'))
+            {
+                return format!("{drive}{rest}");
             }
         }
     }
@@ -133,8 +133,9 @@ pub fn read_pe_version_info(path: &str) -> PeVersionMetadata {
                 && len >= 4
             {
                 let pairs = std::slice::from_raw_parts(ptr as *const u16, (len as usize) / 2);
-                for chunk in pairs.chunks_exact(2) {
-                    codepages.push((chunk[0], chunk[1]));
+                let (chunks, _) = pairs.as_chunks::<2>();
+                for &[lang, cp] in chunks {
+                    codepages.push((lang, cp));
                 }
             }
             // Common English fallbacks

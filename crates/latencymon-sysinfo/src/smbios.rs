@@ -194,7 +194,7 @@ mod tests {
         let mut raw = Vec::new();
         // Type 0 (BIOS), len=9: vendor=1, version=2, release_date=3
         raw.extend_from_slice(&[0, 9, 0, 0, 1, 2, 0, 0, 3]);
-        raw.extend_from_slice(b"American Megatrends\0F20\008/15/2026\0\0");
+        raw.extend_from_slice(b"American Megatrends\0F20\x0008/15/2026\0\0");
         // Type 1 (System), len=6: manufacturer=1, product=2
         raw.extend_from_slice(&[1, 6, 1, 0, 1, 2]);
         raw.extend_from_slice(b"Default string\0Default string\0\0");

@@ -11,10 +11,10 @@ pub use aggregator::{DriverRange, MetricsAggregator};
 pub use conclusion::{Conclusion, VerdictLevel};
 pub use config::{
     AppConfig, AppearanceConfig, CpuSelectionConfig, EtwConfig, GeneralConfig, MeasuringMethod,
-    MeasuringMode, MonitorConfig, SUPPORTED_SCALES, ThemeKind,
+    MeasuringMode, MonitorConfig, ThemeKind,
 };
 pub use events::RawKernelEvent;
-pub use filter::DisplayFilter;
+pub use filter::{CompiledDisplayFilter, DisplayFilter};
 pub use metrics::{
     BackendKind, CoreEfficiency, CpuRow, CpuSpeedCheck, DriverRow, EtwSessionStats, LatencyBuckets,
     MonitorEvent, MonitorEventKind, PercentileSummary, ProcessRow, RollingPercentiles,

@@ -183,6 +183,52 @@ pub fn apply_theme_ui_scale(scale_percent: u16, window: &mut Window, cx: &mut Ap
 }
 
 pub fn detect_windows_dark_mode() -> bool {
-    // Default to dark unless Windows explicitly signals light mode.
-    true
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Registry::{
+            HKEY, HKEY_CURRENT_USER, KEY_READ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW,
+            RegQueryValueExW,
+        };
+        use windows::core::PCWSTR;
+
+        let subkey: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\0"
+            .encode_utf16()
+            .collect();
+        let value_name: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
+
+        unsafe {
+            let mut hkey = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                Some(0),
+                KEY_READ,
+                &mut hkey,
+            )
+            .is_ok()
+            {
+                let mut val = 0u32;
+                let mut len = 4u32;
+                let mut ty = REG_VALUE_TYPE::default();
+                let ok = RegQueryValueExW(
+                    hkey,
+                    PCWSTR(value_name.as_ptr()),
+                    None,
+                    Some(&mut ty),
+                    Some((&mut val as *mut u32).cast::<u8>()),
+                    Some(&mut len),
+                )
+                .is_ok();
+                let _ = RegCloseKey(hkey);
+                if ok {
+                    return val == 0;
+                }
+            }
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
 }

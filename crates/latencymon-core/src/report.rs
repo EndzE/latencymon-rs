@@ -1,7 +1,8 @@
-use crate::metrics::{LatencyBuckets, SessionSnapshot};
+use crate::metrics::{CpuRow, DriverRow, LatencyBuckets, MonitorEvent, ProcessRow, SessionSnapshot};
 use anyhow::Result;
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::Arc;
 
 pub fn format_duration_hms(secs: f64) -> String {
     let total = secs.max(0.0) as u64;
@@ -101,7 +102,12 @@ pub fn render_stats_report(snap: &SessionSnapshot) -> String {
 
     let _ = writeln!(out, "REPORTED HARD PAGEFAULTS");
     let _ = writeln!(out, "--------------------------------------------------------------------------------");
-    let _ = writeln!(out, "Highest hard pagefault resolution (µs):  {:.2}", snap.highest_hpf_us);
+    let _ = writeln!(
+        out,
+        "Highest hard pagefault resolution (µs):  {:.2} ({})",
+        snap.highest_hpf_us,
+        non_empty(&snap.highest_hpf_process)
+    );
     let _ = writeln!(out, "Total number of hard pagefaults:         {}", snap.total_hard_pagefaults);
     let _ = writeln!(out, "Hardest hit process:                     {} ({} faults)", non_empty(&snap.hardest_hit_process), snap.hardest_hit_process_count);
     let _ = writeln!(out);
@@ -124,7 +130,7 @@ fn non_empty(s: &str) -> &str {
     if s.trim().is_empty() { "N/A" } else { s }
 }
 
-pub fn export_drivers_csv(snap: &SessionSnapshot, path: &Path) -> Result<()> {
+pub fn export_drivers_csv(drivers: &[DriverRow], path: &Path) -> Result<()> {
     let mut wtr = csv::Writer::from_path(path)?;
     wtr.write_record([
         "Driver file",
@@ -139,7 +145,7 @@ pub fn export_drivers_csv(snap: &SessionSnapshot, path: &Path) -> Result<()> {
         "Version",
         "Full path",
     ])?;
-    for d in &snap.drivers {
+    for d in drivers {
         wtr.write_record([
             d.file_name.as_str(),
             &d.isr_count.to_string(),
@@ -158,7 +164,7 @@ pub fn export_drivers_csv(snap: &SessionSnapshot, path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn export_processes_csv(snap: &SessionSnapshot, path: &Path) -> Result<()> {
+pub fn export_processes_csv(processes: &[ProcessRow], path: &Path) -> Result<()> {
     let mut wtr = csv::Writer::from_path(path)?;
     wtr.write_record([
         "Process",
@@ -171,7 +177,7 @@ pub fn export_processes_csv(snap: &SessionSnapshot, path: &Path) -> Result<()> {
         "Version",
         "Full path",
     ])?;
-    for p in &snap.processes {
+    for p in processes {
         wtr.write_record([
             p.image_name.as_str(),
             &p.pid.to_string(),
@@ -188,10 +194,11 @@ pub fn export_processes_csv(snap: &SessionSnapshot, path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn export_cpus_csv(snap: &SessionSnapshot, path: &Path) -> Result<()> {
+pub fn export_cpus_csv(cpus: &[CpuRow], path: &Path) -> Result<()> {
     let mut wtr = csv::Writer::from_path(path)?;
     wtr.write_record([
         "CPU",
+        "Core Type",
         "Monitored",
         "ISR count",
         "Highest ISR (us)",
@@ -202,9 +209,10 @@ pub fn export_cpus_csv(snap: &SessionSnapshot, path: &Path) -> Result<()> {
         "Total execution (ms)",
         "Interrupt %",
     ])?;
-    for c in &snap.cpus {
+    for c in cpus {
         wtr.write_record([
             format!("CPU {}", c.cpu_index).as_str(),
+            c.efficiency.badge(),
             if c.monitored { "Yes" } else { "No" },
             c.isr_count.to_string().as_str(),
             format!("{:.2}", c.highest_isr_us).as_str(),
@@ -220,7 +228,7 @@ pub fn export_cpus_csv(snap: &SessionSnapshot, path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn export_monitor_csv(snap: &SessionSnapshot, path: &Path) -> Result<()> {
+pub fn export_monitor_csv(events: &[Arc<MonitorEvent>], path: &Path) -> Result<()> {
     let mut wtr = csv::Writer::from_path(path)?;
     wtr.write_record([
         "Elapsed (s)",
@@ -231,7 +239,7 @@ pub fn export_monitor_csv(snap: &SessionSnapshot, path: &Path) -> Result<()> {
         "Routine / Address",
         "Description",
     ])?;
-    for ev in &snap.monitor_events {
+    for ev in events {
         wtr.write_record([
             &format!("{:.6}", ev.elapsed_secs),
             ev.kind.label(),

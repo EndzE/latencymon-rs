@@ -33,17 +33,35 @@ pub const OPCODE_HARD_FAULT: u8 = 32;
 pub const OPCODE_START: u8 = 1;
 pub const OPCODE_END: u8 = 2;
 pub const OPCODE_DC_START: u8 = 3;
+pub const OPCODE_IMAGE_UNLOAD: u8 = 2;
 pub const OPCODE_IMAGE_LOAD: u8 = 10;
 pub const OPCODE_CSWITCH: u8 = 36;
 pub const OPCODE_READY_THREAD: u8 = 50;
+
+/// Windows `KTHREAD_STATE::Waiting` value in `CSwitch.OldThreadState` (byte offset 14).
+const KTHREAD_STATE_WAITING: u8 = 5;
 
 /// Ultra-low-overhead state tracker that pairs `ReadyThread` (50) -> `CSwitch` (36)
 /// events strictly for our active `TIME_CRITICAL` probe thread (`target_tid`), yielding
 /// exact kernel-to-user-process scheduling latency in microseconds (immune to Windows
 /// waitable-timer tick quantization).
-#[derive(Debug, Default)]
+///
+/// Tracks `CSwitch_OUT`'s `OldThreadState` so thread migrations caused by
+/// `SetThreadGroupAffinity` (`OldThreadState != Waiting`) are never mistaken for
+/// timer wait wakeups.
+#[derive(Debug)]
 pub struct ProbeWakeupTracker {
     last_ready_qpc: Option<i64>,
+    was_waiting: bool,
+}
+
+impl Default for ProbeWakeupTracker {
+    fn default() -> Self {
+        Self {
+            last_ready_qpc: None,
+            was_waiting: true,
+        }
+    }
 }
 
 impl ProbeWakeupTracker {
@@ -63,13 +81,36 @@ impl ProbeWakeupTracker {
         // Both ReadyThread (TThreadId) and CSwitch_V2/V3/V4 (NewThreadId) store the target
         // thread ID at byte offset 0..4, allowing 99.99% of unrelated events to be rejected
         // in a single u32 compare with zero allocations.
-        let tid = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-        if tid != target_tid {
+        let first_tid = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+
+        if opcode == OPCODE_CSWITCH && first_tid != target_tid {
+            // Track CSwitch_OUT for our probe thread: only wakeups following an actual
+            // Waiting state (WaitForSingleObject) represent real timer-to-thread dispatch.
+            if data.len() >= 8 {
+                let old_tid = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+                if old_tid == target_tid {
+                    self.was_waiting = if data.len() >= 15 {
+                        data[14] == KTHREAD_STATE_WAITING
+                    } else {
+                        true
+                    };
+                    if !self.was_waiting {
+                        self.last_ready_qpc = None;
+                    }
+                }
+            }
             return None;
         }
+
+        if first_tid != target_tid {
+            return None;
+        }
+
         match opcode {
             OPCODE_READY_THREAD => {
-                self.last_ready_qpc = Some(event_qpc);
+                if self.was_waiting {
+                    self.last_ready_qpc = Some(event_qpc);
+                }
                 None
             }
             OPCODE_CSWITCH => {
@@ -231,6 +272,16 @@ pub fn decode_kernel_event(
                     file_path,
                 })
             }
+            OPCODE_IMAGE_UNLOAD => {
+                if data.len() < ptr_size {
+                    return None;
+                }
+                let base_address = read_ptr(data, 0, ptr_size)?;
+                if is_64bit && base_address < 0xFFFF_0000_0000_0000 {
+                    return None;
+                }
+                Some(RawKernelEvent::KernelImageUnload { base_address })
+            }
             _ => None,
         }
     } else {
@@ -280,10 +331,11 @@ fn extract_trailing_ascii_exe_name(data: &[u8]) -> Option<String> {
             while i < data.len() && data[i].is_ascii_graphic() {
                 i += 1;
             }
-            if let Ok(s) = std::str::from_utf8(&data[start..i]) {
-                if s.len() >= 5 && s.to_ascii_lowercase().ends_with(".exe") {
-                    best = Some(s);
-                }
+            if let Ok(s) = std::str::from_utf8(&data[start..i])
+                && s.len() >= 5
+                && s.to_ascii_lowercase().ends_with(".exe")
+            {
+                best = Some(s);
             }
         } else {
             i += 1;
@@ -519,5 +571,91 @@ mod tests {
                 )
                 .is_none()
         );
+
+        // CSwitch_OUT with OldThreadState == 1 (Ready, e.g. SetThreadGroupAffinity migration)
+        // must suppress the ensuing ReadyThread -> CSwitch_IN migration pair.
+        let mut cswitch_out_migrate = vec![0u8; 20];
+        cswitch_out_migrate[0..4].copy_from_slice(&other_tid.to_le_bytes()); // NewThreadId
+        cswitch_out_migrate[4..8].copy_from_slice(&probe_tid.to_le_bytes()); // OldThreadId
+        cswitch_out_migrate[14] = 1; // Ready (not Waiting)
+        assert!(
+            tracker
+                .process_thread_sched_event(
+                    OPCODE_CSWITCH,
+                    probe_tid,
+                    4,
+                    2_002_000,
+                    10_000_000.0,
+                    &cswitch_out_migrate,
+                )
+                .is_none()
+        );
+        assert!(
+            tracker
+                .process_thread_sched_event(
+                    OPCODE_READY_THREAD,
+                    probe_tid,
+                    4,
+                    2_002_010,
+                    10_000_000.0,
+                    &probe_tid.to_le_bytes(),
+                )
+                .is_none()
+        );
+        assert!(
+            tracker
+                .process_thread_sched_event(
+                    OPCODE_CSWITCH,
+                    probe_tid,
+                    5,
+                    2_002_090,
+                    10_000_000.0,
+                    &cswitch,
+                )
+                .is_none()
+        );
+
+        // CSwitch_OUT with OldThreadState == 5 (Waiting) re-enables wakeup tracking
+        cswitch_out_migrate[14] = KTHREAD_STATE_WAITING;
+        assert!(
+            tracker
+                .process_thread_sched_event(
+                    OPCODE_CSWITCH,
+                    probe_tid,
+                    5,
+                    2_003_000,
+                    10_000_000.0,
+                    &cswitch_out_migrate,
+                )
+                .is_none()
+        );
+        assert!(
+            tracker
+                .process_thread_sched_event(
+                    OPCODE_READY_THREAD,
+                    probe_tid,
+                    5,
+                    2_004_000,
+                    10_000_000.0,
+                    &probe_tid.to_le_bytes(),
+                )
+                .is_none()
+        );
+        let ev2 = tracker
+            .process_thread_sched_event(
+                OPCODE_CSWITCH,
+                probe_tid,
+                5,
+                2_004_150,
+                10_000_000.0,
+                &cswitch,
+            )
+            .expect("expected ProcessWakeupLatency after Waiting state");
+        match ev2 {
+            RawKernelEvent::ProcessWakeupLatency { latency_us, .. } => {
+                assert!((latency_us - 15.0).abs() < 0.001);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

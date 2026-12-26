@@ -45,12 +45,21 @@ pub enum ProbeError {
     Runtime(#[from] anyhow::Error),
 }
 
+/// Identifies a logical processor in both contiguous ETW index space and Windows group/number space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeCpuTarget {
+    pub cpu_index: u32,
+    pub group: u16,
+    pub group_number: u8,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProbeConfig {
     pub method: MeasuringMethod,
     pub mode: MeasuringMode,
     pub interval_ms: u32,
-    pub monitored_cpus: Vec<u32>,
+    pub monitored_cpus: Vec<ProbeCpuTarget>,
+    pub total_cpus: usize,
     /// When `true` (e.g., `MeasuringMethod::KernelTimer`), directly emits waitable-timer
     /// overshoot samples. When `false` (`MeasuringMethod::InterruptToUserProcess`), the
     /// thread still drives periodic `TIME_CRITICAL` timer wakeups while ETW measures exact
@@ -83,14 +92,16 @@ pub trait LatencyProbeBackend: Send {
 
 /// Zero-driver, Secure Boot & HVCI-safe user-mode active latency probe.
 ///
-/// Uses Windows 10/11 `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` paired with a
-/// `THREAD_PRIORITY_TIME_CRITICAL` thread and sub-microsecond QPC timestamps to measure
+/// Uses Windows 10/11 `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` paired with an MMCSS
+/// `"Pro Audio"` `AVRT_PRIORITY_CRITICAL` thread and sub-microsecond QPC timestamps to measure
 /// kernel timer -> dispatcher -> user-mode thread wakeup latency across monitored CPUs
 /// (supporting multi-group >64 CPU topologies via `SetThreadGroupAffinity`).
 #[derive(Default)]
 pub struct UserModeBackend {
     stop_flag: Arc<AtomicBool>,
     probe_tid: Arc<AtomicU32>,
+    #[cfg(windows)]
+    stop_event: usize,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -99,6 +110,8 @@ impl UserModeBackend {
         Self {
             stop_flag: Arc::new(AtomicBool::new(false)),
             probe_tid: Arc::new(AtomicU32::new(0)),
+            #[cfg(windows)]
+            stop_event: 0,
             worker: None,
         }
     }
@@ -128,7 +141,7 @@ impl LatencyProbeBackend for UserModeBackend {
         }
         self.stop();
 
-        if config.method == MeasuringMethod::None {
+        if config.method == MeasuringMethod::None || config.monitored_cpus.is_empty() {
             return Ok(());
         }
 
@@ -137,12 +150,42 @@ impl LatencyProbeBackend for UserModeBackend {
         let stop_flag = self.stop_flag.clone();
         let probe_tid = self.probe_tid.clone();
 
-        let worker = std::thread::Builder::new()
+        #[cfg(windows)]
+        let stop_event_raw: usize = {
+            use windows::Win32::System::Threading::CreateEventW;
+            use windows::core::PCWSTR;
+            let ev = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+                .map_err(|e| ProbeError::Runtime(anyhow::anyhow!("CreateEventW failed: {e}")))?;
+            ev.0 as usize
+        };
+        #[cfg(not(windows))]
+        let stop_event_raw: usize = 0;
+
+        #[cfg(windows)]
+        {
+            self.stop_event = stop_event_raw;
+        }
+
+        let worker = match std::thread::Builder::new()
             .name("latencymon-latency-probe".into())
             .spawn(move || {
-                run_user_mode_probe_loop(config, tx, stop_flag, probe_tid);
-            })
-            .map_err(|e| ProbeError::Runtime(anyhow::anyhow!("failed to spawn probe thread: {e}")))?;
+                run_user_mode_probe_loop(config, tx, stop_flag, probe_tid, stop_event_raw);
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                #[cfg(windows)]
+                if self.stop_event != 0 {
+                    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+                    unsafe {
+                        let _ = CloseHandle(HANDLE(self.stop_event as *mut core::ffi::c_void));
+                    }
+                    self.stop_event = 0;
+                }
+                return Err(ProbeError::Runtime(anyhow::anyhow!(
+                    "failed to spawn probe thread: {e}"
+                )));
+            }
+        };
 
         self.worker = Some(worker);
         Ok(())
@@ -151,8 +194,24 @@ impl LatencyProbeBackend for UserModeBackend {
     fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         self.probe_tid.store(0, Ordering::SeqCst);
+        #[cfg(windows)]
+        if self.stop_event != 0 {
+            use windows::Win32::Foundation::HANDLE;
+            use windows::Win32::System::Threading::SetEvent;
+            unsafe {
+                let _ = SetEvent(HANDLE(self.stop_event as *mut core::ffi::c_void));
+            }
+        }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
+        }
+        #[cfg(windows)]
+        if self.stop_event != 0 {
+            use windows::Win32::Foundation::{CloseHandle, HANDLE};
+            unsafe {
+                let _ = CloseHandle(HANDLE(self.stop_event as *mut core::ffi::c_void));
+            }
+            self.stop_event = 0;
         }
     }
 }
@@ -169,8 +228,9 @@ fn run_user_mode_probe_loop(
     tx: Sender<ProbeSample>,
     stop_flag: Arc<AtomicBool>,
     probe_tid: Arc<AtomicU32>,
+    stop_event_raw: usize,
 ) {
-    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
     use windows::Win32::System::SystemInformation::GROUP_AFFINITY;
     use windows::Win32::System::Threading::{
@@ -178,16 +238,19 @@ fn run_user_mode_probe_loop(
         AvSetMmThreadPriority, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW,
         GetCurrentProcessorNumberEx, GetCurrentThread, GetCurrentThreadId, SetThreadGroupAffinity,
         SetThreadPriority, SetWaitableTimer, THREAD_PRIORITY_TIME_CRITICAL, TIMER_ALL_ACCESS,
-        WaitForSingleObject,
+        WaitForMultipleObjects,
     };
     use windows::core::{PCWSTR, w};
+
+    if config.monitored_cpus.is_empty() {
+        return;
+    }
 
     unsafe {
         let cur_thread = GetCurrentThread();
         // Register ONLY this lightweight probe thread with Windows MMCSS "Pro Audio" at
         // AVRT_PRIORITY_CRITICAL (real-time priority 26) — the exact scheduling class used
-        // by real-time audio engines on Windows. This prevents csrss/dwm/System threads
-        // (priority 15-24) from preempting the probe while keeping the UI at normal priority.
+        // by real-time audio engines on Windows.
         let mut mmcss_task_idx = 0u32;
         let mmcss_handle = AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut mmcss_task_idx).ok();
         if let Some(h) = mmcss_handle {
@@ -215,6 +278,9 @@ fn run_user_mode_probe_loop(
             return;
         };
 
+        let stop_event = HANDLE(stop_event_raw as *mut core::ffi::c_void);
+        let wait_handles = [timer, stop_event];
+
         let mut qpc_freq_raw = 10_000_000i64;
         let _ = QueryPerformanceFrequency(&mut qpc_freq_raw);
         let qpc_freq = qpc_freq_raw.max(1) as f64;
@@ -223,23 +289,36 @@ fn run_user_mode_probe_loop(
         let due_relative_100ns = -(interval_ms * 10_000);
         let expected_delta_ticks = (interval_ms as f64 * qpc_freq) / 1000.0;
 
-        let monitored = if config.monitored_cpus.is_empty() {
-            vec![0u32]
-        } else {
-            config.monitored_cpus.clone()
-        };
+        let monitored = &config.monitored_cpus;
 
-        // Pin to the first monitored CPU if strict mode or if CPU subset is restricted
+        // When RunOnceAnywhere is used with a restricted CPU subset, pin the thread to the
+        // monitored CPUs of the first active group so wakeups don't land on excluded CPUs.
+        if config.mode == MeasuringMode::RunOnceAnywhere && monitored.len() < config.total_cpus {
+            let target_group = monitored[0].group;
+            let mut mask = 0usize;
+            for c in monitored {
+                if c.group == target_group && (c.group_number as usize) < usize::BITS as usize {
+                    mask |= 1usize << c.group_number;
+                }
+            }
+            if mask != 0 {
+                let affinity = GROUP_AFFINITY {
+                    Mask: mask,
+                    Group: target_group,
+                    Reserved: [0; 3],
+                };
+                let _ = SetThreadGroupAffinity(cur_thread, &affinity, None);
+            }
+        }
+
         let mut cpu_cursor = 0usize;
 
         while !stop_flag.load(Ordering::Relaxed) {
-            let target_cpu = monitored[cpu_cursor % monitored.len()];
+            let target = monitored[cpu_cursor % monitored.len()];
             if config.mode == MeasuringMode::RunOnEachCpuStrict {
-                let group = (target_cpu / 64) as u16;
-                let bit = target_cpu % 64;
                 let affinity = GROUP_AFFINITY {
-                    Mask: 1usize << bit,
-                    Group: group,
+                    Mask: 1usize << target.group_number,
+                    Group: target.group,
                     Reserved: [0; 3],
                 };
                 let _ = SetThreadGroupAffinity(cur_thread, &affinity, None);
@@ -255,8 +334,8 @@ fn run_user_mode_probe_loop(
                 break;
             }
 
-            let wait_res = WaitForSingleObject(timer, 5_000);
-            if stop_flag.load(Ordering::Relaxed) {
+            let wait_res = WaitForMultipleObjects(&wait_handles, false, 5_000);
+            if stop_flag.load(Ordering::Relaxed) || wait_res.0 == WAIT_OBJECT_0.0 + 1 {
                 break;
             }
             if wait_res != WAIT_OBJECT_0 {
@@ -272,10 +351,14 @@ fn run_user_mode_probe_loop(
                 let latency_us = (overshoot_ticks * 1_000_000.0) / qpc_freq;
 
                 let cpu_index = if config.mode == MeasuringMode::RunOnEachCpuStrict {
-                    target_cpu
+                    target.cpu_index
                 } else {
                     let pn = GetCurrentProcessorNumberEx();
-                    (pn.Group as u32) * 64 + (pn.Number as u32)
+                    monitored
+                        .iter()
+                        .find(|c| c.group == pn.Group && c.group_number == pn.Number)
+                        .map(|c| c.cpu_index)
+                        .unwrap_or_else(|| (pn.Group as u32) * 64 + (pn.Number as u32))
                 };
 
                 if tx
@@ -284,10 +367,9 @@ fn run_user_mode_probe_loop(
                         latency_us,
                     })
                     .is_err()
+                    && stop_flag.load(Ordering::Relaxed)
                 {
-                    if stop_flag.load(Ordering::Relaxed) {
-                        break;
-                    }
+                    break;
                 }
             }
         }
@@ -306,6 +388,7 @@ fn run_user_mode_probe_loop(
     _tx: Sender<ProbeSample>,
     _stop_flag: Arc<AtomicBool>,
     _probe_tid: Arc<AtomicU32>,
+    _stop_event_raw: usize,
 ) {
 }
 
@@ -318,18 +401,6 @@ pub fn measure_cpu_speed_sanity_check(logical_cpus: u32) -> CpuSpeedCheck {
     {
         use std::hint::black_box;
         use std::time::{Duration, Instant};
-        use windows::Win32::System::Power::{CallNtPowerInformation, ProcessorInformation};
-
-        #[repr(C)]
-        #[derive(Default, Clone, Copy)]
-        struct ProcessorPowerInformation {
-            number: u32,
-            max_mhz: u32,
-            current_mhz: u32,
-            mhz_limit: u32,
-            max_idle_state: u32,
-            current_idle_state: u32,
-        }
 
         // Brief 8 ms active burst to encourage P-state ramp before sampling current_mhz
         let t0 = Instant::now();
@@ -341,25 +412,12 @@ pub fn measure_cpu_speed_sanity_check(logical_cpus: u32) -> CpuSpeedCheck {
             black_box(acc);
         }
 
-        let detected_cpus = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
-        let count = detected_cpus.max(logical_cpus as usize).clamp(1, 512);
-        let mut out = vec![ProcessorPowerInformation::default(); count];
-        let status = unsafe {
-            CallNtPowerInformation(
-                ProcessorInformation,
-                None,
-                0,
-                Some(out.as_mut_ptr() as *mut core::ffi::c_void),
-                (out.len() * std::mem::size_of::<ProcessorPowerInformation>()) as u32,
-            )
-        };
-        if status.0 == 0 {
-            let reported_mhz = out.iter().map(|p| p.max_mhz).max().unwrap_or(0);
-            let measured_mhz = out.iter().map(|p| p.current_mhz).max().unwrap_or(0);
-            let throttling_suspected =
-                reported_mhz > 0 && measured_mhz > 0 && (measured_mhz as f64) < (reported_mhz as f64 * 0.80);
+        if let Some((reported_mhz, measured_mhz)) =
+            latencymon_sysinfo::query_processor_power_mhz(logical_cpus)
+        {
+            let throttling_suspected = reported_mhz > 0
+                && measured_mhz > 0
+                && (measured_mhz as f64) < (reported_mhz as f64 * 0.80);
             return CpuSpeedCheck {
                 reported_mhz,
                 measured_mhz: if measured_mhz > 0 {
@@ -404,7 +462,7 @@ impl LatencyProbeBackend for StubKernelDriverBackend {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn user_mode_probe_produces_real_microsecond_samples() {
@@ -417,7 +475,12 @@ mod tests {
                     method: MeasuringMethod::KernelTimer,
                     mode: MeasuringMode::RunOnceAnywhere,
                     interval_ms: 5,
-                    monitored_cpus: vec![0],
+                    monitored_cpus: vec![ProbeCpuTarget {
+                        cpu_index: 0,
+                        group: 0,
+                        group_number: 0,
+                    }],
+                    total_cpus: 1,
                     emit_timer_overshoot: true,
                 },
                 tx,
@@ -427,13 +490,52 @@ mod tests {
         let sample = rx
             .recv_timeout(Duration::from_millis(500))
             .expect("expected at least one high-res timer latency sample");
-        assert_ne!(tid_handle.load(Ordering::Acquire), 0, "expected active probe TID");
+        assert_ne!(
+            tid_handle.load(Ordering::Acquire),
+            0,
+            "expected active probe TID"
+        );
         backend.stop();
-        assert_eq!(tid_handle.load(Ordering::Acquire), 0, "expected cleared probe TID after stop");
+        assert_eq!(
+            tid_handle.load(Ordering::Acquire),
+            0,
+            "expected cleared probe TID after stop"
+        );
 
         assert!(sample.latency_us.is_finite());
         assert!(sample.latency_us >= 0.0);
         assert!(sample.latency_us < 250_000.0);
+    }
+
+    #[test]
+    fn stop_wakes_immediately_even_with_long_interval() {
+        let mut backend = UserModeBackend::new();
+        let (tx, _rx) = crossbeam_channel::bounded(4);
+        backend
+            .start(
+                ProbeConfig {
+                    method: MeasuringMethod::KernelTimer,
+                    mode: MeasuringMode::RunOnceAnywhere,
+                    interval_ms: 1000,
+                    monitored_cpus: vec![ProbeCpuTarget {
+                        cpu_index: 0,
+                        group: 0,
+                        group_number: 0,
+                    }],
+                    total_cpus: 1,
+                    emit_timer_overshoot: true,
+                },
+                tx,
+            )
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let t0 = Instant::now();
+        backend.stop();
+        assert!(
+            t0.elapsed() < Duration::from_millis(250),
+            "stop() blocked too long: {:?}",
+            t0.elapsed()
+        );
     }
 
     #[test]
@@ -446,7 +548,12 @@ mod tests {
                     method: MeasuringMethod::InterruptToDpc,
                     mode: MeasuringMode::RunOnceAnywhere,
                     interval_ms: 10,
-                    monitored_cpus: vec![0],
+                    monitored_cpus: vec![ProbeCpuTarget {
+                        cpu_index: 0,
+                        group: 0,
+                        group_number: 0,
+                    }],
+                    total_cpus: 1,
                     emit_timer_overshoot: false,
                 },
                 tx,
@@ -458,6 +565,10 @@ mod tests {
     #[test]
     fn cpu_speed_sanity_check_reads_reported_mhz() {
         let check = measure_cpu_speed_sanity_check(4);
-        assert!(check.reported_mhz > 500, "expected nominal MHz > 500, got {}", check.reported_mhz);
+        assert!(
+            check.reported_mhz > 500,
+            "expected nominal MHz > 500, got {}",
+            check.reported_mhz
+        );
     }
 }
